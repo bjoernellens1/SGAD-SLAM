@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify SGAD's ROCm mapping capsule on real AMD hardware."""
+"""Qualify SGAD's CUDA or ROCm mapping capsule on a real GPU."""
 from __future__ import annotations
 
 import json
@@ -12,13 +12,18 @@ import torch
 from gaussian_rasterizer import GaussianRasterizationSettings, GaussianRasterizer
 from simple_knn._C import distCUDA2
 
-assert os.environ.get("EXPECT_BACKEND") == "rocm"
-assert torch.cuda.is_available() and torch.version.hip, "ROCm torch backend unavailable"
+backend = os.environ.get("EXPECT_BACKEND", "").strip().lower()
+assert backend in {"rocm", "cuda"}, "EXPECT_BACKEND must be rocm or cuda"
+assert torch.cuda.is_available(), "torch GPU backend unavailable"
+if backend == "rocm":
+    assert torch.version.hip, "ROCm image must expose torch.version.hip"
+else:
+    assert torch.version.hip is None, "CUDA image unexpectedly exposes HIP"
 device = torch.device("cuda:0")
 
 # 1. Preserve SGAD's native GICP evidence path. This is intentionally CPU/PCL,
-# matching the default bundled fast_gicp build rather than introducing a new
-# ROCm VGICP implementation.
+# matching the default bundled fast_gicp build rather than introducing a GPU
+# VGICP implementation on either backend.
 target = np.array(
     [
         [0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2],
@@ -39,7 +44,7 @@ transform = pygicp.align_points(
 assert transform.shape == (4, 4) and np.isfinite(transform).all()
 
 # 2. Exact Open3D Tensor/RGB-D odometry surface used by SGAD VisualOdometer.
-assert o3d.core.cuda.is_available(), "AMD Open3D HIP GPU backend unavailable"
+assert o3d.core.cuda.is_available(), "Open3D GPU backend unavailable"
 o3d_device = o3d.core.Device("CUDA:0")
 x = o3d.core.Tensor([[1.0, 2.0], [3.0, 4.0]], o3d.core.Dtype.Float32, o3d_device)
 assert abs(float((x * 2.0 + 1.0).sum().cpu().numpy()) - 24.0) < 1e-5
@@ -69,7 +74,7 @@ odom = o3d.t.pipelines.odometry.rgbd_odometry_multi_scale(
 )
 assert np.isfinite(odom.transformation.cpu().numpy()).all()
 
-# 3. SGAD's exact vendored simple-knn tree executes on AMD GPU.
+# 3. SGAD's exact vendored simple-knn tree executes on the GPU backend.
 pts = torch.tensor(target[:8], dtype=torch.float32, device=device)
 d2 = distCUDA2(pts)
 assert d2.is_cuda and torch.isfinite(d2).all()
@@ -110,8 +115,10 @@ assert all(torch.isfinite(t).all() for t in outputs if isinstance(t, torch.Tenso
 assert means3d.grad is not None and torch.isfinite(means3d.grad).all()
 
 print(json.dumps({
-    "backend": "rocm",
+    "backend": backend,
     "hip": torch.version.hip,
+    "cuda": torch.version.cuda,
+    "torch": torch.__version__,
     "torch_device": torch.cuda.get_device_name(0),
     "open3d_version": o3d.__version__,
     "gicp_translation_norm": float(np.linalg.norm(transform[:3, 3])),
