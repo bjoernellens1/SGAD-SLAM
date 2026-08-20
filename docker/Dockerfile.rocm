@@ -1,0 +1,112 @@
+# SGAD-SLAM controlled/stress ROCm image.
+# GICP evidence remains the bundled CPU/PCL implementation; only GPU mapping
+# components are ported to ROCm. Paper-mode CUDA remains a separate identity.
+ARG ROCM_PYTORCH_IMAGE=rocm/pytorch:rocm7.2.4_ubuntu22.04_py3.10_pytorch_release_2.9.1@sha256:9c9592175fece788d6c0b86059012f49b568dc95c98c13879dfdf89c30342559
+FROM ${ROCM_PYTORCH_IMAGE}
+
+ARG SGAD_UPSTREAM_SHA=2dca26dcef242edf07c3c361be390d3ca254aa43
+ARG OPEN3D_AMD_SHA=50bb2505be991392f7cdfd040802db7bbf6ef2a8
+ARG RASTERIZER_SHA=2b2cc38861c01d936ba415364854a3cef321431a
+ARG EVAL3D_SHA=9b3cc08be5440db9c375cc21e3bd65bb4a337db7
+ARG ROCM_ARCH=gfx1201
+ARG AMD_MOAT_SHA=f69bb67d70e7a47af00095dab7029c230a30be73
+ARG AMD_GAUSSIAN_SPLATTING_ROCM_SHA=dfb1dd1cbcc508e08c7395b27953620121dad1fc
+ARG MINIFORGE_VERSION=24.7.1-2
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROCM_HOME=/opt/rocm \
+    CUDA_HOME=/opt/rocm \
+    PYTORCH_ROCM_ARCH=${ROCM_ARCH} \
+    TORCH_CUDA_ARCH_LIST="" \
+    PIP_NO_CACHE_DIR=1 \
+    EXPECT_BACKEND=rocm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential git wget ca-certificates ninja-build cmake pkg-config \
+      libopenblas-dev gfortran libboost-all-dev \
+      xorg-dev libxcb-shm0 libglu1-mesa-dev libssl-dev libc++-dev libc++abi-dev \
+      libsdl2-dev libxi-dev libtbb-dev libosmesa6-dev libudev-dev libusb-1.0-0-dev \
+      autoconf libtool libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --upgrade pip setuptools wheel 'cmake>=3.24' ninja
+
+# Author instructions require PCL 1.14 for the bundled fast_gicp. Install the
+# native libraries in a dedicated conda prefix while keeping ROCm PyTorch's
+# Python environment as the application environment.
+RUN wget -q \
+      "https://github.com/conda-forge/miniforge/releases/download/${MINIFORGE_VERSION}/Miniforge3-${MINIFORGE_VERSION}-Linux-x86_64.sh" \
+      -O /tmp/miniforge.sh \
+    && bash /tmp/miniforge.sh -b -p /opt/miniforge \
+    && rm /tmp/miniforge.sh \
+    && /opt/miniforge/bin/conda create -y -p /opt/pcl-env -c conda-forge \
+       'pcl=1.14.*' 'eigen=3.4.*' \
+    && /opt/miniforge/bin/conda clean -afy
+ENV CMAKE_PREFIX_PATH=/opt/pcl-env:/opt/rocm \
+    PKG_CONFIG_PATH=/opt/pcl-env/lib/pkgconfig:/opt/pcl-env/share/pkgconfig \
+    LD_LIBRARY_PATH=/opt/pcl-env/lib:/opt/rocm/lib:${LD_LIBRARY_PATH}
+
+# AMD Open3D HIP. Version 0.19 is an explicit controlled/stress portability
+# adaptation from SGAD's author-pinned Open3D 0.18.0.
+WORKDIR /opt
+RUN git clone https://github.com/AMD-Ecosystem/Open3D.git Open3D \
+    && git -C Open3D checkout --detach ${OPEN3D_AMD_SHA} \
+    && test "$(git -C Open3D rev-parse HEAD)" = "${OPEN3D_AMD_SHA}" \
+    && cmake -S /opt/Open3D -B /opt/Open3D/build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DUSE_HIP=ON \
+      -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+      -DCMAKE_PREFIX_PATH=/opt/rocm \
+      -DCMAKE_HIP_ARCHITECTURES=${ROCM_ARCH} \
+      -DPython3_EXECUTABLE=$(which python) \
+      -DBUILD_PYTHON_MODULE=ON \
+      -DBUILD_GUI=OFF -DBUILD_WEBRTC=OFF -DBUILD_EXAMPLES=OFF \
+      -DBUILD_UNIT_TESTS=OFF -DBUILD_BENCHMARKS=OFF \
+      -DBUILD_JUPYTER_EXTENSION=OFF -DBUILD_PYTORCH_OPS=OFF \
+      -DBUILD_TENSORFLOW_OPS=OFF -DBUNDLE_OPEN3D_ML=OFF \
+      -DBUILD_ISPC_MODULE=OFF -DBUILD_COMMON_CUDA_ARCHS=OFF \
+    && cmake --build /opt/Open3D/build --target pip-package --parallel "$(nproc)" \
+    && python -m pip install /opt/Open3D/build/lib/python_package/pip_package/open3d-*.whl
+
+WORKDIR /workspace/SGAD-SLAM
+COPY . /workspace/SGAD-SLAM
+
+# Build SGAD's bundled GICP without its optional CUDA VGICP path. The tracker
+# still gets the exact PCL/GICP evidence it expects; ResearchFlow's controlled
+# wrapper may discard the optimized pose while retaining correspondence evidence.
+RUN CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
+    python -m pip install --no-build-isolation ./submodules/fast_gicp
+
+# Exact bundled simple-knn plus the external rasterizer revision that mutable
+# master resolved to before and at the audited SGAD release.
+COPY docker/patches/hipify-sgad-extensions.py /tmp/hipify-sgad-extensions.py
+RUN cd /workspace/SGAD-SLAM/submodules/simple-knn \
+    && python /tmp/hipify-sgad-extensions.py \
+    && python -m pip install --no-build-isolation . \
+    && cd /opt \
+    && git clone https://github.com/pengchongH/gaussian_rasterizer_smallerGSradii.git sgad-rasterizer \
+    && git -C sgad-rasterizer checkout --detach ${RASTERIZER_SHA} \
+    && test "$(git -C sgad-rasterizer rev-parse HEAD)" = "${RASTERIZER_SHA}" \
+    && cd /opt/sgad-rasterizer \
+    && python /tmp/hipify-sgad-extensions.py \
+    && python -m pip install --no-build-isolation .
+
+RUN grep -v -E '^(open3d==|git\+https://github.com/pengchongH/gaussian_rasterizer_smallerGSradii.git$|git\+https://github.com/eriksandstroem/evaluate_3d_reconstruction_lib.git)' requirements.txt > /tmp/requirements.txt \
+    && python -m pip install -r /tmp/requirements.txt \
+    && python -m pip install "git+https://github.com/eriksandstroem/evaluate_3d_reconstruction_lib.git@${EVAL3D_SHA}"
+
+COPY scripts/smoke/sgad_rocm.py /opt/smoke/sgad_rocm.py
+
+LABEL researchflow.method="sgad_slam" \
+      researchflow.upstream.sha="${SGAD_UPSTREAM_SHA}" \
+      researchflow.backend="rocm" \
+      researchflow.rocm="7.2.4" \
+      researchflow.amd_moat.sha="${AMD_MOAT_SHA}" \
+      researchflow.open3d.amd.sha="${OPEN3D_AMD_SHA}" \
+      researchflow.open3d.author_version="0.18.0" \
+      researchflow.open3d.portability_version="0.19.0" \
+      researchflow.rasterizer.sha="${RASTERIZER_SHA}" \
+      researchflow.fast_gicp.tree="edc85a66d4efda406f24b881d18e239333f84bb0" \
+      researchflow.simple_knn.tree="03a6c64c27a1ab4af10d887b1575b21cd95444b0" \
+      researchflow.pcl="1.14" \
+      researchflow.amd_gaussian_splatting_reference.sha="${AMD_GAUSSIAN_SPLATTING_ROCM_SHA}"
+
+CMD ["python", "/opt/smoke/sgad_rocm.py"]
