@@ -1,0 +1,99 @@
+# SGAD-SLAM CUDA author/reference capsule.
+# Author-reported stack: Python 3.9.21, Torch 2.0.0, CUDA 11.8, RTX 4090,
+# Open3D 0.18.0, NumPy 1.26.4, FAISS-GPU 1.8.0 and PCL 1.14.
+FROM nvidia/cuda:11.8.0-cudnn8-devel-ubuntu22.04
+
+ARG SGAD_UPSTREAM_SHA=2dca26dcef242edf07c3c361be390d3ca254aa43
+ARG RASTERIZER_SHA=2b2cc38861c01d936ba415364854a3cef321431a
+ARG EVAL3D_SHA=9b3cc08be5440db9c375cc21e3bd65bb4a337db7
+ARG FAISS_REF=v1.8.0
+ARG MINIFORGE_VERSION=24.7.1-2
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    EXPECT_BACKEND=cuda \
+    CUDA_HOME=/usr/local/cuda \
+    TORCH_CUDA_ARCH_LIST="8.9;8.0+PTX"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential git wget ca-certificates ninja-build pkg-config swig \
+      libopenblas-dev gfortran libboost-all-dev \
+      libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
+      libx11-6 libxi6 libxrandr2 libxinerama1 libxcursor1 libxkbcommon0 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN wget -q \
+      "https://github.com/conda-forge/miniforge/releases/download/${MINIFORGE_VERSION}/Miniforge3-${MINIFORGE_VERSION}-Linux-x86_64.sh" \
+      -O /tmp/miniforge.sh \
+    && bash /tmp/miniforge.sh -b -p /opt/conda \
+    && rm /tmp/miniforge.sh \
+    && /opt/conda/bin/conda create -y -n sgad python=3.9.21 pip=24.3.1 \
+    && /opt/conda/bin/conda install -y -n sgad -c conda-forge \
+       cmake=3.25.0 'pcl=1.14.*' 'eigen=3.4.*' \
+    && /opt/conda/bin/conda clean -afy
+ENV PATH=/opt/conda/envs/sgad/bin:/opt/conda/bin:${PATH} \
+    CMAKE_PREFIX_PATH=/opt/conda/envs/sgad \
+    PKG_CONFIG_PATH=/opt/conda/envs/sgad/lib/pkgconfig:/opt/conda/envs/sgad/share/pkgconfig \
+    LD_LIBRARY_PATH=/opt/conda/envs/sgad/lib:${LD_LIBRARY_PATH}
+
+RUN python -m pip install --upgrade setuptools wheel ninja \
+    && python -m pip install \
+      torch==2.0.0 torchvision==0.15.1 torchaudio==2.0.1 \
+      --index-url https://download.pytorch.org/whl/cu118
+
+# Author instructions specify faiss-gpu=1.8.0. Build that exact upstream release
+# against this capsule's CUDA 11.8 instead of depending on a mutable conda build.
+WORKDIR /opt
+RUN git clone --depth 1 --branch ${FAISS_REF} https://github.com/facebookresearch/faiss.git faiss \
+    && cmake -S /opt/faiss -B /opt/faiss/build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DFAISS_ENABLE_GPU=ON \
+      -DFAISS_ENABLE_PYTHON=ON \
+      -DBUILD_TESTING=OFF \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBLA_VENDOR=OpenBLAS \
+      -DCMAKE_CUDA_ARCHITECTURES="80;89" \
+      -DPython_EXECUTABLE=$(which python) \
+    && cmake --build /opt/faiss/build --target faiss swigfaiss --parallel "$(nproc)" \
+    && cd /opt/faiss/build/faiss/python \
+    && python setup.py install \
+    && python -c 'import faiss; print("faiss", getattr(faiss, "__version__", "1.8.0"))'
+
+WORKDIR /workspace/SGAD-SLAM
+COPY . /workspace/SGAD-SLAM
+
+# Install the author requirements while replacing mutable git dependencies with
+# exact audited revisions below.
+RUN grep -v -E '^(git\+https://github.com/pengchongH/gaussian_rasterizer_smallerGSradii.git$|git\+https://github.com/eriksandstroem/evaluate_3d_reconstruction_lib.git)' requirements.txt > /tmp/requirements.txt \
+    && python -m pip install -r /tmp/requirements.txt \
+    && python -m pip install "git+https://github.com/eriksandstroem/evaluate_3d_reconstruction_lib.git@${EVAL3D_SHA}"
+
+# Exact bundled CPU/PCL GICP evidence path; optional CUDA VGICP stays disabled,
+# matching SGAD's default fast_gicp build.
+RUN CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
+    python -m pip install --no-build-isolation ./submodules/fast_gicp
+
+# Exact bundled simple-knn and exact smaller-radius rasterizer revision.
+RUN python -m pip install --no-build-isolation ./submodules/simple-knn \
+    && cd /opt \
+    && git clone https://github.com/pengchongH/gaussian_rasterizer_smallerGSradii.git sgad-rasterizer \
+    && git -C sgad-rasterizer checkout --detach ${RASTERIZER_SHA} \
+    && test "$(git -C sgad-rasterizer rev-parse HEAD)" = "${RASTERIZER_SHA}" \
+    && python -m pip install --no-build-isolation /opt/sgad-rasterizer
+
+COPY scripts/smoke/sgad_rocm.py /opt/smoke/sgad_gpu.py
+
+LABEL researchflow.method="sgad_slam" \
+      researchflow.upstream.sha="${SGAD_UPSTREAM_SHA}" \
+      researchflow.backend="cuda" \
+      researchflow.cuda="11.8" \
+      researchflow.python="3.9.21" \
+      researchflow.torch="2.0.0+cu118" \
+      researchflow.open3d="0.18.0" \
+      researchflow.numpy="1.26.4" \
+      researchflow.faiss="1.8.0" \
+      researchflow.pcl="1.14" \
+      researchflow.rasterizer.sha="${RASTERIZER_SHA}" \
+      researchflow.fast_gicp.tree="edc85a66d4efda406f24b881d18e239333f84bb0" \
+      researchflow.simple_knn.tree="03a6c64c27a1ab4af10d887b1575b21cd95444b0"
+
+CMD ["python", "/opt/smoke/sgad_gpu.py"]
